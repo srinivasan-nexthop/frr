@@ -238,9 +238,10 @@ static struct peer *peer_xfer_conn(struct peer *from_peer)
 
 	if (event_is_scheduled(going_away->t_gr_restart)) {
 		struct timeval remain = event_timer_remain(going_away->t_gr_restart);
+		void (*gr_restart_func)(struct event *) = going_away->t_gr_restart->func;
 
 		event_cancel(&going_away->t_gr_restart);
-		event_add_timer_tv(bm->master, bgp_graceful_restart_timer_expire, keeper, &remain,
+		event_add_timer_tv(bm->master, gr_restart_func, keeper, &remain,
 				   &keeper->t_gr_restart);
 		if (bgp_debug_neighbor_events(peer))
 			zlog_debug("%pBP %s: migrated restart timer (%ld sec remain) to keeper",
@@ -860,9 +861,13 @@ static void bgp_set_llgr_stale(struct peer *peer, afi_t afi, safi_t safi)
 	}
 }
 
-static void bgp_graceful_restart_timer_expire(struct event *event)
+/*
+ * Mark LLGR-stale / start the long-lived timers for every AFI/SAFI. Safe to
+ * call synchronously from bgp_stop(): unlike bgp_graceful_restart_timer_off()
+ * below, this never deletes the peer or frees the connection.
+ */
+static void bgp_graceful_restart_llgr_arm(struct peer_connection *connection)
 {
-	struct peer_connection *connection = EVENT_ARG(event);
 	struct peer *peer = connection->peer;
 	struct peer *tmp_peer;
 	struct listnode *node, *nnode;
@@ -917,6 +922,26 @@ static void bgp_graceful_restart_timer_expire(struct event *event)
 			bgp_clear_stale_route(peer, afi, safi);
 		}
 	}
+}
+
+static void bgp_graceful_restart_timer_expire(struct event *event)
+{
+	struct peer_connection *connection = EVENT_ARG(event);
+
+	bgp_graceful_restart_llgr_arm(connection);
+	bgp_graceful_restart_timer_off(connection);
+}
+
+/*
+ * Finish what bgp_graceful_restart_timer_expire() above does, minus the
+ * LLGR-arm step, which bgp_stop() already ran synchronously for the
+ * restart-time-0 case. This can delete the peer (bgp_graceful_restart_timer_off()
+ * -> peer_delete()), so it must only ever run as its own event-loop callback,
+ * never nested inside bgp_stop()'s call stack.
+ */
+static void bgp_graceful_restart_timer_off_expire(struct event *event)
+{
+	struct peer_connection *connection = EVENT_ARG(event);
 
 	bgp_graceful_restart_timer_off(connection);
 }
@@ -2218,11 +2243,14 @@ void bgp_fsm_change_status(struct peer_connection *connection,
 /*
  * Drop the connection's ready events, but keep a graceful restart timer
  * that has already expired (restart-time 0): its callback is the only
- * place that starts long-lived graceful restart (LLGR).
+ * place that starts long-lived graceful restart (LLGR) / finishes the
+ * GR restart teardown.
  */
 static void bgp_connection_flush_ready_events(struct peer_connection *connection)
 {
 	bool gr_restart = event_is_scheduled(connection->t_gr_restart);
+	void (*gr_restart_func)(struct event *) =
+		gr_restart ? connection->t_gr_restart->func : NULL;
 
 	event_cancel_event_ready(bm->master, connection);
 	if (gr_restart && !event_is_scheduled(connection->t_gr_restart)) {
@@ -2230,7 +2258,7 @@ static void bgp_connection_flush_ready_events(struct peer_connection *connection
 			zlog_debug("%pBP graceful restart timer re-armed after event flush for %s",
 				   connection->peer,
 				   bgp_peer_get_connection_direction_string(connection));
-		BGP_TIMER_ON(connection->t_gr_restart, bgp_graceful_restart_timer_expire, 0);
+		BGP_TIMER_ON(connection->t_gr_restart, gr_restart_func, 0);
 	}
 }
 
@@ -2264,6 +2292,7 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 	enum bgp_fsm_state_progress ret = BGP_FSM_SUCCESS;
 	struct peer *peer = connection->peer;
 	struct bgp *bgp = peer->bgp;
+	bool llgr_arm_now = false;
 
 	peer->nsf_af_count = 0;
 
@@ -2349,11 +2378,45 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 					   peer, bgp->stalepath_time,
 					   bgp_peer_get_connection_direction_string(connection));
 			}
-			BGP_TIMER_ON(connection->t_gr_restart,
-				     bgp_graceful_restart_timer_expire,
-				     peer->v_gr_restart);
 			BGP_TIMER_ON(connection->t_gr_stale, bgp_graceful_stale_timer_expire,
 				     bgp->stalepath_time);
+			/*
+			 * A restart-time of 0 means the GR restart period is
+			 * already over: mark LLGR-stale right now instead of
+			 * only via a 0-second timer, so the marking itself can
+			 * never be lost to a subsequent bgp_stop() (e.g. a
+			 * failed reconnect) racing with the event-flush above.
+			 * The rest of the teardown (which may delete a
+			 * dynamic-neighbor peer) still runs via t_gr_restart,
+			 * protected the same way as before by the preserve-
+			 * and-rearm logic in bgp_connection_flush_ready_events().
+			 */
+			if (peer->v_gr_restart == 0) {
+				/*
+				 * bgp_stop() can run again for this connection
+				 * before t_gr_restart fires (e.g. from
+				 * bgp_clearing_completed()) while NSF_WAIT is
+				 * still set. Only arm once per GR-down cycle;
+				 * event_is_scheduled() is false on first entry
+				 * and true afterwards (preserved/re-armed by
+				 * bgp_connection_flush_ready_events() above),
+				 * so this mirrors the *t_ptr guard BGP_TIMER_ON
+				 * already gives the non-zero-restart-time branch
+				 * below. The actual LLGR-arm call is made further
+				 * down, after this function's own af_sflags reset
+				 * loop runs, so that reset can't immediately wipe
+				 * the PEER_STATUS_LLGR_WAIT flag it sets.
+				 */
+				if (!event_is_scheduled(connection->t_gr_restart)) {
+					llgr_arm_now = true;
+					BGP_TIMER_ON(connection->t_gr_restart,
+						     bgp_graceful_restart_timer_off_expire, 0);
+				}
+			} else {
+				BGP_TIMER_ON(connection->t_gr_restart,
+					     bgp_graceful_restart_timer_expire,
+					     peer->v_gr_restart);
+			}
 		} else {
 			UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_MODE);
 
@@ -2492,6 +2555,16 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 
 	peer->update_time = 0;
 	connection->open_as = 0;
+
+	/*
+	 * Now that the af_sflags reset loop above has run, it's safe to mark
+	 * LLGR-stale: PEER_STATUS_LLGR_WAIT (set by bgp_graceful_restart_llgr_arm())
+	 * would otherwise be wiped out by that loop a few lines above. This must
+	 * still run before the dynamic-peer peer_delete() below, which can free
+	 * peer/connection.
+	 */
+	if (llgr_arm_now)
+		bgp_graceful_restart_llgr_arm(connection);
 
 	if (!peer_is_config_node(peer) && !(CHECK_FLAG(peer->flags, PEER_FLAG_DELETE))) {
 		peer_delete(peer);
